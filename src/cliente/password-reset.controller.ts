@@ -1,99 +1,233 @@
-import { Request, Response } from "express"
-import { ClienteRepository } from "./cliente.repository.js"
-import bcrypt from "bcryptjs"
-import transporter from "../mailService.js"
+import { Request, Response } from "express";
+import crypto from "crypto";
+import bcrypt from "bcryptjs";
+import { RowDataPacket } from "mysql2";
+import { pool } from "../shared/db/conn.mysql.js";
+import transporter from "../mailService.js";
 
-const repository = new ClienteRepository()
-const resetCodes = new Map<string, { code: string, expires: number }>()
+const OTP_TTL_MINUTES = 10;
+const OTP_COOLDOWN_SECONDS = 60;
+const MAX_OTP_ATTEMPTS = 5;
+const MIN_PASSWORD_LENGTH = 8;
+const GENERIC_SEND_MESSAGE = "Si el email está registrado, se enviará un código de recuperación";
+
+function sha256Hex(value: string): string {
+    return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function safeHexEqual(a: string, b: string): boolean {
+    const bufA = Buffer.from(a, "utf8");
+    const bufB = Buffer.from(b, "utf8");
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
 
 async function sendCode(req: Request, res: Response) {
-    const { email } = req.body
-    
+    const email = String(req.body?.email || "").trim().toLowerCase();
+
     if (!email) {
-        return res.status(400).json({ error: "Email es requerido" })
+        return res.status(400).json({ error: "Email es requerido" });
     }
 
-    const cliente = await repository.findByEmail(email)
-    if (!cliente) {
-        return res.status(404).json({ error: "Email no encontrado" })
-    }
-
-    const code = Math.floor(100000 + Math.random() * 900000).toString()
-    const expires = Date.now() + 10 * 60 * 1000 // 10 minutes
-    
-    resetCodes.set(email, { code, expires })
-    
     try {
-        await transporter.sendMail({
-            from: process.env.EMAIL_USER,
-            to: email,
-            subject: 'Código de recuperación de contraseña',
-            html: `
-                <h2>Código de recuperación</h2>
-                <p>Tu código de verificación es: <strong>${code}</strong></p>
-                <p>Este código expira en 10 minutos.</p>
-            `
-        })
-        res.status(200).json({ message: "Código enviado al email" })
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            "SELECT idCliente, email FROM clientes WHERE LOWER(email) = ? AND activo = TRUE LIMIT 1",
+            [email]
+        );
+
+        if (clientes.length === 0) {
+            return res.status(200).json({ message: GENERIC_SEND_MESSAGE });
+        }
+
+        const [existing] = await pool.query<RowDataPacket[]>(
+            "SELECT TIMESTAMPDIFF(SECOND, createdAt, NOW()) AS elapsedSeconds FROM password_reset_codes WHERE email = ? LIMIT 1",
+            [email]
+        );
+
+        if (existing.length > 0 && Number(existing[0].elapsedSeconds) < OTP_COOLDOWN_SECONDS) {
+            const remaining = OTP_COOLDOWN_SECONDS - Number(existing[0].elapsedSeconds);
+            return res.status(429).json({
+                error: `Debe esperar ${remaining} segundos antes de solicitar un nuevo código`
+            });
+        }
+
+        const code = crypto.randomInt(100000, 1000000).toString();
+        const codeHash = sha256Hex(code);
+
+        await pool.execute(
+            `INSERT INTO password_reset_codes (email, codeHash, resetTokenHash, expiresAt, attempts, verified, createdAt)
+             VALUES (?, ?, NULL, DATE_ADD(NOW(), INTERVAL ? MINUTE), 0, 0, NOW())
+             ON DUPLICATE KEY UPDATE
+               codeHash = VALUES(codeHash),
+               resetTokenHash = NULL,
+               expiresAt = VALUES(expiresAt),
+               attempts = 0,
+               verified = 0,
+               createdAt = NOW()`,
+            [email, codeHash, OTP_TTL_MINUTES]
+        );
+
+        try {
+            await transporter.sendMail({
+                from: process.env.EMAIL_USER,
+                to: email,
+                subject: "Código de recuperación de contraseña",
+                html: `
+                    <h2>Código de recuperación</h2>
+                    <p>El código de verificación es: <strong>${code}</strong></p>
+                    <p>Este código expira en ${OTP_TTL_MINUTES} minutos.</p>
+                `
+            });
+        } catch (mailError) {
+            console.error("Error enviando email de recuperación:", mailError);
+            await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+            return res.status(503).json({ error: "No se pudo enviar el correo de recuperación. Intente nuevamente." });
+        }
+
+        return res.status(200).json({ message: GENERIC_SEND_MESSAGE });
     } catch (error) {
-        console.error('Error enviando email:', error)
-        console.log(`Código para ${email}: ${code}`) // Fallback
-        res.status(200).json({ message: "Código enviado al email" })
+        console.error("Error en sendCode:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
     }
 }
 
 async function verifyCode(req: Request, res: Response) {
-    const { email, code } = req.body
-    
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const code = String(req.body?.code || "").trim();
+
     if (!email || !code) {
-        return res.status(400).json({ error: "Email y código son requeridos" })
+        return res.status(400).json({ error: "Email y código son requeridos" });
     }
 
-    const storedData = resetCodes.get(email)
-    if (!storedData) {
-        return res.status(400).json({ error: "Código no encontrado" })
-    }
+    try {
+        const [rows] = await pool.query<RowDataPacket[]>(
+            "SELECT email, codeHash, expiresAt, (expiresAt < NOW()) AS isExpired, attempts FROM password_reset_codes WHERE email = ? LIMIT 1",
+            [email]
+        );
 
-    if (Date.now() > storedData.expires) {
-        resetCodes.delete(email)
-        return res.status(400).json({ error: "Código expirado" })
-    }
+        if (rows.length === 0) {
+            return res.status(400).json({ error: "Código no encontrado o expirado" });
+        }
 
-    if (storedData.code !== code) {
-        return res.status(400).json({ error: "Código incorrecto" })
+        const record = rows[0];
+
+        if (Number(record.isExpired) === 1) {
+            await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+            return res.status(400).json({ error: "Código expirado" });
+        }
+
+        if (Number(record.attempts) >= MAX_OTP_ATTEMPTS) {
+            await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+            return res.status(429).json({ error: "Demasiados intentos fallidos. Solicite un nuevo código" });
+        }
+
+        if (!safeHexEqual(sha256Hex(code), String(record.codeHash))) {
+            const nextAttempts = Number(record.attempts) + 1;
+            if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+                await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+                return res.status(429).json({ error: "Demasiados intentos fallidos. Solicite un nuevo código" });
+            }
+            await pool.execute(
+                "UPDATE password_reset_codes SET attempts = ? WHERE email = ?",
+                [nextAttempts, email]
+            );
+            return res.status(400).json({ error: "Código incorrecto" });
+        }
+
+        const resetToken = crypto.randomBytes(32).toString("hex");
+        const resetTokenHash = sha256Hex(resetToken);
+
+        await pool.execute(
+            "UPDATE password_reset_codes SET verified = 1, resetTokenHash = ? WHERE email = ?",
+            [resetTokenHash, email]
+        );
+
+        return res.status(200).json({
+            message: "Código verificado correctamente",
+            resetToken
+        });
+    } catch (error) {
+        console.error("Error en verifyCode:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
     }
-    
-    res.status(200).json({ message: "Código verificado correctamente" })
 }
 
 async function resetPassword(req: Request, res: Response) {
-    const { email, newPassword } = req.body
-    
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const newPassword = String(req.body?.newPassword || "");
+    const resetToken = typeof req.body?.resetToken === "string" ? req.body.resetToken.trim() : "";
+    const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+
     if (!email || !newPassword) {
-        return res.status(400).json({ error: "Email y nueva contraseña son requeridos" })
+        return res.status(400).json({ error: "Email y nueva contraseña son requeridos" });
     }
 
-    const storedData = resetCodes.get(email)
-    if (!storedData) {
-        return res.status(400).json({ error: "Debe verificar el código primero" })
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({
+            error: `La contraseña debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres`
+        });
     }
 
-    const salt = await bcrypt.genSalt(10)
-    const hashedPassword = await bcrypt.hash(newPassword, salt)
+    if (!resetToken && !code) {
+        return res.status(400).json({ error: "Debe verificar el código primero" });
+    }
 
     try {
-        const cliente = await repository.findByEmail(email)
-        if (!cliente) {
-            return res.status(404).json({ error: "Cliente no encontrado" })
+        const [rows] = await pool.query<RowDataPacket[]>(
+            "SELECT email, codeHash, resetTokenHash, expiresAt, (expiresAt < NOW()) AS isExpired, attempts, verified FROM password_reset_codes WHERE email = ? LIMIT 1",
+            [email]
+        );
+
+        if (rows.length === 0) {
+            return res.status(400).json({ error: "Debe verificar el código primero" });
         }
 
-        await repository.update(cliente.idCliente!.toString(), { passwordHash: hashedPassword } as any)
-        resetCodes.delete(email)
-        
-        res.status(200).json({ message: "Contraseña actualizada correctamente" })
+        const record = rows[0];
+
+        if (Number(record.isExpired) === 1) {
+            await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+            return res.status(400).json({ error: "Código expirado" });
+        }
+
+        if (Number(record.verified) !== 1) {
+            return res.status(400).json({ error: "Debe verificar el código primero" });
+        }
+
+        const tokenValid = resetToken && record.resetTokenHash
+            ? safeHexEqual(sha256Hex(resetToken), String(record.resetTokenHash))
+            : false;
+        const codeValid = !resetToken && code
+            ? safeHexEqual(sha256Hex(code), String(record.codeHash))
+            : false;
+
+        if (!tokenValid && !codeValid) {
+            return res.status(400).json({ error: "Token o código de recuperación inválido" });
+        }
+
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            "SELECT idCliente FROM clientes WHERE LOWER(email) = ? AND activo = TRUE LIMIT 1",
+            [email]
+        );
+
+        if (clientes.length === 0) {
+            return res.status(404).json({ error: "Cliente no encontrado" });
+        }
+
+        const salt = await bcrypt.genSalt(10);
+        const hashedPassword = await bcrypt.hash(newPassword, salt);
+
+        await pool.execute(
+            "UPDATE clientes SET passwordHash = ? WHERE idCliente = ? AND activo = TRUE",
+            [hashedPassword, clientes[0].idCliente]
+        );
+
+        await pool.execute("DELETE FROM password_reset_codes WHERE email = ?", [email]);
+
+        return res.status(200).json({ message: "Contraseña actualizada correctamente" });
     } catch (error) {
-        res.status(500).json({ error: "Error al actualizar contraseña" })
+        console.error("Error en resetPassword:", error);
+        return res.status(500).json({ error: "Error al actualizar contraseña" });
     }
 }
 
-export { sendCode, verifyCode, resetPassword }
+export { sendCode, verifyCode, resetPassword };

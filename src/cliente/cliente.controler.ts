@@ -166,9 +166,8 @@ const isMatch = await bcrypt.compare(password, cliente.passwordHash);
                 return res.status(500).json({ error: "La clave secreta no está definida en el entorno" });
             }
     
-            // Generación del token
             const token = jwt.sign(
-                { idCliente: cliente.idCliente, email: cliente.email },
+                { idCliente: cliente.idCliente, email: cliente.email, rol: 'cliente' },
                 process.env.JWT_SECRET,
                 { expiresIn: "1h" }
             );
