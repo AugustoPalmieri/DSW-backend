@@ -3,75 +3,119 @@ import { Cliente } from "./cliente.entity.js";
 import { pool } from "../shared/db/conn.mysql.js";
 import { ResultSetHeader, RowDataPacket } from "mysql2";
 
+const PUBLIC_COLUMNS = "idCliente, nombre, apellido, telefono, email, direccion";
 
+export type ClienteUpdateInput = Partial<Pick<Cliente, "nombre" | "apellido" | "telefono" | "email" | "direccion" | "passwordHash">>;
 
-export class ClienteRepository implements Repository<Cliente>{
-    public async findAll(): Promise< Cliente[]| undefined>  {
-        const [clientes] = await pool.query('select * from clientes WHERE activo = TRUE')
-        return clientes as Cliente[]  
+export class ClienteRepository implements Repository<Cliente> {
+    public async findAll(): Promise<Cliente[] | undefined> {
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            `SELECT ${PUBLIC_COLUMNS} FROM clientes WHERE activo = TRUE`
+        );
+        return clientes as Cliente[];
     }
+
     public async findOne(item: { id: string }): Promise<Cliente | undefined> {
-        const id = Number.parseInt(item.id);
-    
-        if (isNaN(id)) {
-            throw new Error('ID no válido');  // Lanza un error si el ID no es un número
+        const id = Number.parseInt(item.id, 10);
+        if (isNaN(id) || id <= 0) {
+            return undefined;
         }
-        const [clientes] = await pool.query<RowDataPacket[]>('select * from clientes where idCliente = ? AND activo = TRUE', [id]);
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            `SELECT ${PUBLIC_COLUMNS} FROM clientes WHERE idCliente = ? AND activo = TRUE LIMIT 1`,
+            [id]
+        );
         if (clientes.length === 0) {
             return undefined;
         }
-    
-        const cliente = clientes[0] as Cliente;
-        return cliente;
+        return clientes[0] as Cliente;
     }
 
     public async add(clienteInput: Cliente): Promise<Cliente | undefined> {
-        const {idCliente,...clienteRow}=clienteInput
-        const [result]= await pool.query<ResultSetHeader>('INSERT INTO clientes SET ?', [clienteRow])
-        clienteInput.idCliente=result.insertId
-        return clienteInput
+        const clienteRow = {
+            nombre: clienteInput.nombre,
+            apellido: clienteInput.apellido,
+            telefono: clienteInput.telefono,
+            email: clienteInput.email ?? null,
+            direccion: clienteInput.direccion ?? null,
+            passwordHash: clienteInput.passwordHash
+        };
+        const [result] = await pool.query<ResultSetHeader>("INSERT INTO clientes SET ?", [clienteRow]);
+        return {
+            idCliente: result.insertId,
+            nombre: clienteInput.nombre,
+            apellido: clienteInput.apellido,
+            telefono: clienteInput.telefono,
+            email: clienteInput.email,
+            direccion: clienteInput.direccion
+        } as Cliente;
     }
-    public async update(id: string, clienteInput: Cliente): Promise<Cliente | undefined> {
-        try {
-            const clienteId = Number.parseInt(id);
-            const { idCliente, passwordHash, ...clienteRow } = clienteInput;
-    
-            console.log('Datos enviados para actualizar:', clienteRow, 'passwordHash:', passwordHash);
-    
-            if (passwordHash) {
-                // Actualiza con el nuevo hash de la contraseña
-                await pool.query(
-                    'UPDATE clientes SET ? WHERE idCliente = ?',
-                    [{ ...clienteRow, passwordHash }, clienteId]
-                );
-            } else {
-                // Actualiza sin modificar la contraseña
-                await pool.query('UPDATE clientes SET ? WHERE idCliente = ?', [clienteRow, clienteId]);
-            }
-    
-            return await this.findOne({ id });
-        } catch (error) {
-            console.error('Error al actualizar el cliente:', error);
-            throw new Error('No se pudo actualizar el cliente');
-        }
-    }
-    
-    public async delete(item: { id: string; }): Promise<Cliente | undefined>{
-        const clienteToDelete = await this.findOne(item)
-        if (!clienteToDelete) return undefined
-        const clienteId = Number.parseInt(item.id)
 
-        // Borrado lógico: marcar como inactivo para preservar historial de pedidos
-        await pool.query('UPDATE clientes SET activo = FALSE WHERE idCliente = ?', [clienteId])
-        return clienteToDelete
+    public async update(id: string, clienteInput: ClienteUpdateInput): Promise<Cliente | undefined> {
+        const clienteId = Number.parseInt(id, 10);
+        if (isNaN(clienteId) || clienteId <= 0) {
+            return undefined;
+        }
+
+        const updateFields: Record<string, any> = {};
+        const allowedKeys: (keyof ClienteUpdateInput)[] = [
+            "nombre",
+            "apellido",
+            "telefono",
+            "email",
+            "direccion",
+            "passwordHash"
+        ];
+
+        for (const key of allowedKeys) {
+            if (clienteInput[key] !== undefined) {
+                updateFields[key] = clienteInput[key];
+            }
+        }
+
+        if (Object.keys(updateFields).length === 0) {
+            return await this.findOne({ id });
+        }
+
+        const [result] = await pool.query<ResultSetHeader>(
+            "UPDATE clientes SET ? WHERE idCliente = ? AND activo = TRUE",
+            [updateFields, clienteId]
+        );
+
+        if (result.affectedRows === 0) {
+            return undefined;
+        }
+
+        return await this.findOne({ id });
     }
+
+    public async delete(item: { id: string }): Promise<Cliente | undefined> {
+        const clienteToDelete = await this.findOne(item);
+        if (!clienteToDelete) return undefined;
+
+        const clienteId = Number.parseInt(item.id, 10);
+        await pool.query("UPDATE clientes SET activo = FALSE WHERE idCliente = ? AND activo = TRUE", [clienteId]);
+        return clienteToDelete;
+    }
+
     public async findByEmail(email: string): Promise<Cliente | undefined> {
-        const [clientes] = await pool.query<RowDataPacket[]>('SELECT * FROM clientes WHERE email = ?', [email]);
-        console.log('Clientes encontrados:', clientes); // Verifica los datos obtenidos
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            `SELECT ${PUBLIC_COLUMNS} FROM clientes WHERE LOWER(email) = LOWER(?) AND activo = TRUE LIMIT 1`,
+            [email]
+        );
         if (clientes.length === 0) {
             return undefined;
         }
-        const cliente = clientes[0] as Cliente;
-        return cliente;
+        return clientes[0] as Cliente;
     }
-}   
+
+    public async findAuthByEmail(email: string): Promise<Cliente | undefined> {
+        const [clientes] = await pool.query<RowDataPacket[]>(
+            `SELECT ${PUBLIC_COLUMNS}, passwordHash FROM clientes WHERE LOWER(email) = LOWER(?) AND activo = TRUE LIMIT 1`,
+            [email]
+        );
+        if (clientes.length === 0) {
+            return undefined;
+        }
+        return clientes[0] as Cliente;
+    }
+}

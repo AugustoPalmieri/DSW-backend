@@ -1,69 +1,129 @@
-import { Request, Response, NextFunction } from "express"
-import { ClienteRepository } from "./cliente.repository.js"
-import { Cliente } from "./cliente.entity.js"
-import bcrypt from "bcryptjs"
-import jwt from "jsonwebtoken"
-import nodemailer from "nodemailer"
-const passwordResetCodes = new Map<string, string>(); 
+import { Request, Response, NextFunction } from "express";
+import { ClienteRepository, ClienteUpdateInput } from "./cliente.repository.js";
+import { Cliente } from "./cliente.entity.js";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
 
-const repository = new ClienteRepository()
+const repository = new ClienteRepository();
+const MIN_PASSWORD_LENGTH = 8;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function sanitizeClienteInput(req: Request, res: Response, next:NextFunction){
-    req.body.sanitizedData ={
-        idCliente: req.body.idCliente,
-        nombre: req.body.nombre,
-        apellido: req.body.apellido,
-        telefono: req.body.telefono,
-        email: req.body.email,
-        direccion: req.body.direccion,
-        password:req.body.password,
-        passwordHash:req.body.passwordHash||undefined,
-    }
-    next()
+function parsePositiveIntId(rawId: string): number | null {
+    if (!/^\d+$/.test(rawId)) return null;
+    const id = Number.parseInt(rawId, 10);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-async function findAll(req:Request,res:Response){
-    res.json({data:await repository.findAll()})
+function canAccessCliente(req: Request, targetId: number): boolean {
+    const user = (req as any).user;
+    if (!user) return false;
+    return user.rol === "admin" || Number(user.idCliente) === targetId;
 }
 
-async function findOne(req:Request,res: Response){
-    const cliente = await repository.findOne({id:req.params.idCliente}) 
-    if(!cliente){
-        return res.status(404).send({message: 'Cliente Not Found'})
+function sanitizeClienteInput(req: Request, _res: Response, next: NextFunction) {
+    const sanitized: Record<string, any> = {};
+    const allowedFields = ["nombre", "apellido", "telefono", "email", "direccion", "password"] as const;
+
+    for (const field of allowedFields) {
+        if (req.body[field] !== undefined) {
+            sanitized[field] = typeof req.body[field] === "string" && field !== "password"
+                ? req.body[field].trim()
+                : req.body[field];
+        }
     }
-    res.json(cliente)
+
+    req.body.sanitizedData = sanitized;
+    next();
+}
+
+async function findAll(_req: Request, res: Response) {
+    try {
+        const clientes = await repository.findAll();
+        return res.json({ data: clientes });
+    } catch (error) {
+        console.error("Error al obtener clientes:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
+    }
+}
+
+async function findOne(req: Request, res: Response) {
+    const id = parsePositiveIntId(req.params.idCliente);
+    if (!id) {
+        return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+
+    if (!canAccessCliente(req, id)) {
+        return res.status(403).json({ error: "Acceso denegado" });
+    }
+
+    try {
+        const cliente = await repository.findOne({ id: String(id) });
+        if (!cliente) {
+            return res.status(404).send({ message: "Cliente Not Found" });
+        }
+        return res.json(cliente);
+    } catch (error) {
+        console.error("Error al obtener cliente:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
+    }
 }
 
 async function add(req: Request, res: Response) {
-    const { nombre, apellido, telefono, email, direccion, password } = req.body;
+    const data = req.body.sanitizedData || req.body;
+    const nombre = typeof data.nombre === "string" ? data.nombre.trim() : "";
+    const apellido = typeof data.apellido === "string" ? data.apellido.trim() : "";
+    const telefono = typeof data.telefono === "string" ? data.telefono.trim() : "";
+    const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+    const direccion = typeof data.direccion === "string" ? data.direccion.trim() : undefined;
+    const password = typeof data.password === "string" ? data.password : "";
+
     if (!nombre || !apellido || !email || !password) {
         return res.status(400).json({ error: "Todos los campos son obligatorios" });
     }
-    const clienteExistente = await repository.findByEmail(email);
-    if (clienteExistente) {
-        return res.status(400).json({ error: "El email ya está registrado" });
-    }
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
 
-    const nuevoCliente = new Cliente(
-        nombre,
-        apellido,
-        telefono,
-        email,
-        direccion,
-        hashedPassword
-    );
+    if (!EMAIL_REGEX.test(email)) {
+        return res.status(400).json({ error: "Formato de email inválido" });
+    }
+
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({
+            error: `La contraseña debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres`
+        });
+    }
+
     try {
+        const clienteExistente = await repository.findByEmail(email);
+        if (clienteExistente) {
+            return res.status(400).json({ error: "El email ya está registrado" });
+        }
+
+        const salt = await bcrypt.genSalt(10);
+        const hashedPassword = await bcrypt.hash(password, salt);
+
+        const nuevoCliente = new Cliente(
+            nombre,
+            apellido,
+            telefono,
+            email,
+            direccion,
+            hashedPassword
+        );
+
         const clienteCreado = await repository.add(nuevoCliente);
         return res.status(201).json({ message: "Usuario registrado exitosamente", data: clienteCreado });
-    } catch (error) {
+    } catch (error: any) {
+        if (error?.code === "ER_DUP_ENTRY") {
+            return res.status(400).json({ error: "El email ya está registrado" });
+        }
+        console.error("Error al crear cliente:", error);
         return res.status(500).json({ error: "Error al crear el cliente" });
     }
 }
 
 async function addRapido(req: Request, res: Response) {
-    const { nombre, apellido, telefono } = req.body;
+    const nombre = typeof req.body?.nombre === "string" ? req.body.nombre.trim() : "";
+    const apellido = typeof req.body?.apellido === "string" ? req.body.apellido.trim() : "";
+    const telefono = typeof req.body?.telefono === "string" ? req.body.telefono.trim() : "";
 
     if (!nombre || !apellido || !telefono) {
         return res.status(400).json({ error: "Nombre, apellido y teléfono son obligatorios" });
@@ -73,179 +133,159 @@ async function addRapido(req: Request, res: Response) {
         nombre,
         apellido,
         telefono,
-        undefined,   // email
-        undefined,   // direccion
-        'SIN_PASSWORD' // passwordHash placeholder
+        undefined,
+        undefined,
+        "SIN_PASSWORD"
     );
 
     try {
         const clienteCreado = await repository.add(nuevoCliente);
         return res.status(201).json({ message: "Cliente registrado exitosamente", data: clienteCreado });
     } catch (error) {
+        console.error("Error en registro rápido:", error);
         return res.status(500).json({ error: "Error al crear el cliente" });
     }
 }
+
 async function update(req: Request, res: Response) {
-    const idCliente = req.params.idCliente;
-    const sanitizedData = req.body.sanitizedData || req.body;
+    const id = parsePositiveIntId(req.params.idCliente);
+    if (!id) {
+        return res.status(400).json({ error: "ID de cliente inválido" });
+    }
 
-    // Si incluye "password", genera el hash y actualiza "passwordHash"
-    if (sanitizedData.password) {
+    if (!canAccessCliente(req, id)) {
+        return res.status(403).json({ error: "Acceso denegado" });
+    }
+
+    const sanitizedData = req.body.sanitizedData || {};
+    const updatePayload: ClienteUpdateInput = {};
+
+    if (sanitizedData.nombre !== undefined) updatePayload.nombre = sanitizedData.nombre;
+    if (sanitizedData.apellido !== undefined) updatePayload.apellido = sanitizedData.apellido;
+    if (sanitizedData.telefono !== undefined) updatePayload.telefono = sanitizedData.telefono;
+    if (sanitizedData.direccion !== undefined) updatePayload.direccion = sanitizedData.direccion;
+
+    if (sanitizedData.email !== undefined) {
+        const email = String(sanitizedData.email).trim().toLowerCase();
+        if (email && !EMAIL_REGEX.test(email)) {
+            return res.status(400).json({ error: "Formato de email inválido" });
+        }
+        updatePayload.email = email || undefined;
+    }
+
+    if (typeof sanitizedData.password === "string" && sanitizedData.password.length > 0) {
+        if (sanitizedData.password.length < MIN_PASSWORD_LENGTH) {
+            return res.status(400).json({
+                error: `La contraseña debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres`
+            });
+        }
         const salt = await bcrypt.genSalt(10);
-        sanitizedData.passwordHash = await bcrypt.hash(sanitizedData.password, salt);
-        delete sanitizedData.password; // No almacenar la contraseña en texto plano
+        updatePayload.passwordHash = await bcrypt.hash(sanitizedData.password, salt);
     }
 
     try {
-        const cliente = await repository.update(idCliente, sanitizedData);
+        if (updatePayload.email) {
+            const existing = await repository.findByEmail(updatePayload.email);
+            if (existing && existing.idCliente !== id) {
+                return res.status(400).json({ error: "El email ya está registrado" });
+            }
+        }
 
+        const cliente = await repository.update(String(id), updatePayload);
         if (!cliente) {
-            return res.status(404).send({ message: 'Cliente Not Found' });
+            return res.status(404).send({ message: "Cliente Not Found" });
         }
 
-        return res.status(200).send({ 
-            message: 'CLIENTE MODIFICADO CORRECTAMENTE', 
-        
-            data: cliente 
+        return res.status(200).send({
+            message: "CLIENTE MODIFICADO CORRECTAMENTE",
+            data: cliente
         });
-    } catch (error) {
-        console.error('Error al actualizar el cliente:', error);
-        return res.status(500).send({ error: 'Error al actualizar el cliente' });
-    }
-}
-
-
-
-
-async function remove(req: Request,res: Response){
-    try {
-        const id = req.params.idCliente 
-        const cliente = await repository.delete({id})
-        if(!cliente){
-            return res.status(404).send({message: 'Cliente Not Found'})
-        }
-        return res.status(200).send({message: 'CLIENTE ELIMINADO CORRECTAMENTE'})
     } catch (error: any) {
-        return res.status(500).send({message: error.message || 'Error al eliminar el cliente'})
+        if (error?.code === "ER_DUP_ENTRY") {
+            return res.status(400).json({ error: "El email ya está registrado" });
+        }
+        console.error("Error al actualizar el cliente:", error);
+        return res.status(500).send({ error: "Error al actualizar el cliente" });
     }
 }
+
+async function remove(req: Request, res: Response) {
+    const id = parsePositiveIntId(req.params.idCliente);
+    if (!id) {
+        return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+
+    try {
+        const cliente = await repository.delete({ id: String(id) });
+        if (!cliente) {
+            return res.status(404).send({ message: "Cliente Not Found" });
+        }
+        return res.status(200).send({ message: "CLIENTE ELIMINADO CORRECTAMENTE" });
+    } catch (error) {
+        console.error("Error al eliminar cliente:", error);
+        return res.status(500).send({ message: "Error al eliminar el cliente" });
+    }
+}
+
 async function findByEmail(req: Request, res: Response) {
-        const email = req.params.email;
+    try {
+        const email = String(req.params.email || "").trim().toLowerCase();
         const cliente = await repository.findByEmail(email);
         if (!cliente) {
-            return res.status(404).send({ message: 'Cliente Not Found' });
+            return res.status(404).send({ message: "Cliente Not Found" });
         }
-        res.json(cliente);
+        return res.json(cliente);
+    } catch (error) {
+        console.error("Error al buscar cliente por email:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
     }
-
-    
-    async function login(req: Request, res: Response) {
-        const { email, password } = req.body;
-    
-        if (!email || !password) {
-            return res.status(400).json({ error: "Todos los campos son obligatorios" });
-        }
-    
-        try {
-            const cliente = await repository.findByEmail(email);
-            if (!cliente) {
-                return res.status(400).json({ error: "Credenciales inválidas" });
-            }
-    
-            // Comparar la contraseña ingresada con el passwordHash en la base de datos
-            if (!cliente.passwordHash || cliente.passwordHash === 'SIN_PASSWORD') {
-    return res.status(400).json({ error: "Este cliente no tiene contraseña configurada. Contacte al administrador." });
 }
 
-const isMatch = await bcrypt.compare(password, cliente.passwordHash);
-            if (!isMatch) {
-                return res.status(400).json({ error: "Credenciales inválidas" });
-            }
-    
-            if (!process.env.JWT_SECRET) {
-                return res.status(500).json({ error: "La clave secreta no está definida en el entorno" });
-            }
-    
-            const token = jwt.sign(
-                { idCliente: cliente.idCliente, email: cliente.email, rol: 'cliente' },
-                process.env.JWT_SECRET,
-                { expiresIn: "1h" }
-            );
-    
-            // Devolver el token y el idCliente en la respuesta
-            res.status(200).json({
-                token,
-                cliente: {
-                    idCliente: cliente.idCliente, // Agregar idCliente en la respuesta
-                    email: cliente.email          // Puedes agregar otros datos si lo deseas
-                },
-                message: "Inicio de sesión exitoso"
-            });
-        } catch (error) {
-            console.error("Error al intentar iniciar sesión:", error);
-            res.status(500).json({ error: "Error interno del servidor" });
+async function login(req: Request, res: Response) {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (!email || !password) {
+        return res.status(400).json({ error: "Todos los campos son obligatorios" });
+    }
+
+    try {
+        const cliente = await repository.findAuthByEmail(email);
+        if (!cliente) {
+            return res.status(400).json({ error: "Credenciales inválidas" });
         }
+
+        if (!cliente.passwordHash || cliente.passwordHash === "SIN_PASSWORD") {
+            return res.status(400).json({ error: "Este cliente no tiene contraseña configurada. Contacte al administrador." });
+        }
+
+        const isMatch = await bcrypt.compare(password, cliente.passwordHash);
+        if (!isMatch) {
+            return res.status(400).json({ error: "Credenciales inválidas" });
+        }
+
+        if (!process.env.JWT_SECRET?.trim()) {
+            return res.status(500).json({ error: "La clave secreta no está definida en el entorno" });
+        }
+
+        const token = jwt.sign(
+            { idCliente: cliente.idCliente, email: cliente.email, rol: "cliente" },
+            process.env.JWT_SECRET,
+            { expiresIn: "1h" }
+        );
+
+        return res.status(200).json({
+            token,
+            cliente: {
+                idCliente: cliente.idCliente,
+                email: cliente.email
+            },
+            message: "Inicio de sesión exitoso"
+        });
+    } catch (error) {
+        console.error("Error al intentar iniciar sesión:", error);
+        return res.status(500).json({ error: "Error interno del servidor" });
     }
-    async function requestPasswordReset(req: Request, res: Response) {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: "Email requerido" });
-
-    const cliente = await repository.findByEmail(email);
-    if (!cliente) return res.status(404).json({ error: "Usuario no encontrado" });
-
-    // Generar código de 6 dígitos
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    passwordResetCodes.set(email, code);
-
-    // Configura tu transporte de correo (ajusta con tus credenciales)
-    const transporter = nodemailer.createTransport({
-        service: "gmail",
-        auth: {
-            user: process.env.EMAIL_USER,
-            pass: process.env.EMAIL_PASS,
-        },
-    });
-
-    await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: email,
-        subject: "Código para restablecer contraseña",
-        text: `Tu código de recuperación es: ${code}`,
-    });
-
-    res.json({ message: "Código enviado al email" });
-}
-async function resetPassword(req: Request, res: Response) {
-    const { email, code, newPassword } = req.body;
-    if (!email || !code || !newPassword) {
-        return res.status(400).json({ error: "Faltan datos" });
-    }
-
-    const savedCode = passwordResetCodes.get(email);
-    if (!savedCode || savedCode !== code) {
-        return res.status(400).json({ error: "Código incorrecto o expirado" });
-    }
-
-    // Actualiza la contraseña
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
-
-    const cliente = await repository.findByEmail(email);
-    if (!cliente) return res.status(404).json({ error: "Usuario no encontrado" });
-
-    cliente.passwordHash = hashedPassword;
-    if (!cliente.idCliente) {
-        return res.status(500).json({ error: "El cliente no tiene un idCliente definido" });
-    }
-    await repository.update(cliente.idCliente.toString(), cliente);
-
-    passwordResetCodes.delete(email); 
-
-    res.json({ message: "Contraseña actualizada correctamente" });
 }
 
-
-    
-    
-export{sanitizeClienteInput, findAll, findOne,add,addRapido,update, remove,findByEmail,login, requestPasswordReset,
-    resetPassword};
+export { sanitizeClienteInput, findAll, findOne, add, addRapido, update, remove, findByEmail, login };
