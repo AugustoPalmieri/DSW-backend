@@ -2,196 +2,305 @@ import { Request, Response, NextFunction } from "express";
 import { PedidoRepository } from "./pedido.repository.js";
 import { Pedido } from "./pedido.entity.js";
 import transporter from "../mailService.js";
-import { HamburguesaRepository } from "../hamburguesa/hamburguesa.repository.js";
-import { pool } from "../shared/db/conn.mysql.js";
-import { RowDataPacket } from "mysql2";
-const repository_4 = new PedidoRepository();
+import { ESTADOS_PEDIDO, ESTADOS_PEDIDO_VALIDOS, MODALIDADES_PEDIDO } from "./pedido.constants.js";
 
-function sanitizePedidoInput(req: Request, res: Response, next: NextFunction) {
+const repository = new PedidoRepository();
+
+function parsePositiveIntId(rawId: string): number | null {
+    if (!/^\d+$/.test(rawId)) return null;
+    const id = Number.parseInt(rawId, 10);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function canAccessPedido(req: Request, idCliente: number): boolean {
+    const user = (req as any).user;
+    if (!user) return false;
+    return user.rol === "admin" || Number(user.idCliente) === Number(idCliente);
+}
+
+function escapeHtml(value: unknown): string {
+    return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function validateHamburguesas(raw: unknown): { idHamburguesa: number; cantidad: number; nombre?: string }[] | null {
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+
+    const validated: { idHamburguesa: number; cantidad: number; nombre?: string }[] = [];
+    for (const item of raw) {
+        const idHamburguesa = Number((item as any)?.idHamburguesa);
+        const cantidad = Number((item as any)?.cantidad);
+        if (!Number.isInteger(idHamburguesa) || idHamburguesa <= 0 || !Number.isInteger(cantidad) || cantidad <= 0) {
+            return null;
+        }
+        validated.push({
+            idHamburguesa,
+            cantidad,
+            nombre: typeof (item as any)?.nombre === "string" ? (item as any).nombre : undefined
+        });
+    }
+    return validated;
+}
+
+function sanitizePedidoInput(req: Request, _res: Response, next: NextFunction) {
     req.body.sanitizedEnter = {
-        idPedido: req.body.idPedido,
-        modalidad: req.body.modalidad,
-        estado: req.body.estado,
-        idCliente: req.body.idCliente,
-        hamburguesas: req.body.hamburguesas,
+        modalidad: typeof req.body.modalidad === "string" ? req.body.modalidad.trim().toUpperCase() : undefined,
+        estado: typeof req.body.estado === "string" ? req.body.estado.trim().toUpperCase() : undefined,
+        idCliente: req.body.idCliente !== undefined ? Number(req.body.idCliente) : undefined,
+        hamburguesas: req.body.hamburguesas
     };
     next();
 }
 
-async function findAll(req: Request, res: Response) {
-    const pedidos = await repository_4.findAll();
-    res.json({ data: pedidos });
+async function findAll(_req: Request, res: Response) {
+    try {
+        const pedidos = await repository.findAll();
+        return res.json({ data: pedidos });
+    } catch (error) {
+        console.error("Error al obtener pedidos:", error);
+        return res.status(500).send({ message: "Error al obtener los pedidos" });
+    }
 }
 
 async function findOne(req: Request, res: Response) {
-    const pedido = await repository_4.findOne({ id: req.params.idPedido });
-    if (!pedido) {
-        res.status(404).send({ message: 'Pedido No Encontrado' });
-    } else {
-        res.json(pedido);
+    const id = parsePositiveIntId(req.params.idPedido);
+    if (!id) {
+        return res.status(400).send({ message: "ID de pedido inválido" });
+    }
+
+    try {
+        const pedido = await repository.findOne({ id: String(id) });
+        if (!pedido) {
+            return res.status(404).send({ message: "Pedido No Encontrado" });
+        }
+
+        if (!canAccessPedido(req, pedido.idCliente)) {
+            return res.status(403).send({ message: "Acceso denegado" });
+        }
+
+        return res.json(pedido);
+    } catch (error) {
+        console.error("Error al obtener pedido:", error);
+        return res.status(500).send({ message: "Error al obtener el pedido" });
     }
 }
 
 async function add(req: Request, res: Response) {
-    const enter = req.body.sanitizedEnter;
-    const hamburguesas = req.body.hamburguesas;
+    const enter = req.body.sanitizedEnter || {};
+    const user = (req as any).user;
 
-    console.log('Datos recibidos:', { enter, hamburguesas });
-
-    if (!hamburguesas || hamburguesas.length === 0) {
-        return res.status(400).send({ message: 'Debe incluir al menos una hamburguesa en el pedido' });
+    if (!Array.isArray(enter.hamburguesas) || enter.hamburguesas.length === 0) {
+        return res.status(400).send({ message: "Debe incluir al menos una hamburguesa en el pedido" });
     }
-    const fechaPedido = new Date();
 
-    const pedidoEnter = new Pedido(fechaPedido,enter.modalidad, 0, enter.estado, enter.idCliente);
-    pedidoEnter.hamburguesas = hamburguesas;
-    
-    console.log('Pedido a crear:', pedidoEnter);
-    
+    const hamburguesas = validateHamburguesas(enter.hamburguesas);
+    if (!hamburguesas) {
+        return res.status(400).send({ message: "Las hamburguesas y cantidades del pedido son inválidas" });
+    }
+
+    if (!enter.modalidad || !MODALIDADES_PEDIDO.includes(enter.modalidad)) {
+        return res.status(400).send({ message: "La modalidad debe ser TAKEAWAY o DELIVERY" });
+    }
+
+    const idCliente = user?.rol === "admin"
+        ? Number(enter.idCliente)
+        : Number(user?.idCliente);
+
+    if (!Number.isInteger(idCliente) || idCliente <= 0) {
+        return res.status(400).send({ message: "ID de cliente inválido" });
+    }
+
+    const fechaPedido = new Date();
+    const pedidoEnter = new Pedido(
+        fechaPedido,
+        enter.modalidad,
+        0,
+        ESTADOS_PEDIDO.EN_PROCESO,
+        idCliente
+    );
+    pedidoEnter.hamburguesas = hamburguesas as any;
+
     try {
-        const pedido = await repository_4.add(pedidoEnter);
+        const pedido = await repository.add(pedidoEnter);
         if (pedido) {
             await sendConfirmationEmail(pedido);
-        } else {
-            console.error('Pedido no encontrado');
         }
-        return res.status(201).send({ message: 'PEDIDO CREADO', data: pedido });
+        return res.status(201).send({ message: "PEDIDO CREADO", data: pedido });
     } catch (error: any) {
-        console.error('Error creando pedido:', error);
-        return res.status(400).send({ message: error.message });
+        console.error("Error creando pedido:", error);
+        return res.status(400).send({ message: error?.message || "No se pudo crear el pedido" });
     }
 }
 
 async function update(req: Request, res: Response) {
-    req.body.sanitizedEnter.idPedido = req.params.idPedido;
-
-    const hamburguesas = req.body.hamburguesas;
-
-    if (!hamburguesas || hamburguesas.length === 0) {
-        return res.status(400).send({ message: 'Debe incluir al menos una hamburguesa en el pedido' });
+    const id = parsePositiveIntId(req.params.idPedido);
+    if (!id) {
+        return res.status(400).send({ message: "ID de pedido inválido" });
     }
 
-    const pedidoEnter = new Pedido(
-        req.body.sanitizedEnter.fechaPedido,
-        req.body.sanitizedEnter.modalidad,
-        0, 
-        req.body.sanitizedEnter.estado,
-        req.body.sanitizedEnter.idCliente
-    );
+    const enter = req.body.sanitizedEnter || {};
+    const user = (req as any).user;
 
-    pedidoEnter.idPedido = parseInt(req.params.idPedido, 10);
-    pedidoEnter.hamburguesas = hamburguesas;
+    if (!Array.isArray(enter.hamburguesas) || enter.hamburguesas.length === 0) {
+        return res.status(400).send({ message: "Debe incluir al menos una hamburguesa en el pedido" });
+    }
+
+    const hamburguesas = validateHamburguesas(enter.hamburguesas);
+    if (!hamburguesas) {
+        return res.status(400).send({ message: "Las hamburguesas y cantidades del pedido son inválidas" });
+    }
+
+    if (!enter.modalidad || !MODALIDADES_PEDIDO.includes(enter.modalidad)) {
+        return res.status(400).send({ message: "La modalidad debe ser TAKEAWAY o DELIVERY" });
+    }
 
     try {
-        const pedido = await repository_4.update(req.params.idPedido, pedidoEnter);
-        if (!pedido) {
-            return res.status(404).send({ message: 'Pedido No Encontrado' });
+        const existing = await repository.findOne({ id: String(id) });
+        if (!existing) {
+            return res.status(404).send({ message: "Pedido No Encontrado" });
         }
-        await sendConfirmationEmail(pedido);
 
-        return res.status(200).send({ message: 'PEDIDO MODIFICADO CORRECTAMENTE', data: pedido });
+        if (!canAccessPedido(req, existing.idCliente)) {
+            return res.status(403).send({ message: "Acceso denegado" });
+        }
+
+        if (existing.estado === ESTADOS_PEDIDO.ENTREGADO) {
+            return res.status(400).send({ message: "No se puede modificar un pedido que ya fue entregado" });
+        }
+
+        let nextEstado = existing.estado;
+        if (user?.rol === "admin" && enter.estado) {
+            if (!ESTADOS_PEDIDO_VALIDOS.includes(enter.estado)) {
+                return res.status(400).send({ message: "Estado de pedido inválido" });
+            }
+            nextEstado = enter.estado;
+        }
+
+        const nextClienteId = user?.rol === "admin" && Number.isInteger(enter.idCliente) && enter.idCliente > 0
+            ? enter.idCliente
+            : existing.idCliente;
+
+        const pedidoEnter = new Pedido(
+            existing.fechaPedido,
+            enter.modalidad,
+            0,
+            nextEstado,
+            nextClienteId
+        );
+        pedidoEnter.idPedido = id;
+        pedidoEnter.hamburguesas = hamburguesas as any;
+
+        const pedido = await repository.update(String(id), pedidoEnter);
+        if (!pedido) {
+            return res.status(404).send({ message: "Pedido No Encontrado" });
+        }
+
+        await sendConfirmationEmail(pedido);
+        return res.status(200).send({ message: "PEDIDO MODIFICADO CORRECTAMENTE", data: pedido });
     } catch (error: any) {
-        return res.status(400).send({ message: error.message });
+        console.error("Error actualizando pedido:", error);
+        return res.status(400).send({ message: error?.message || "No se pudo modificar el pedido" });
     }
 }
 
 async function remove(req: Request, res: Response) {
-    const id = req.params.idPedido;
-
-    const pedido = await repository_4.findOne({ id });
-    if (!pedido) {
-        return res.status(404).send({ message: 'Pedido no encontrado' });
-    }
-
-    if (pedido.estado !== 'ENTREGADO') {
-        return res.status(400).send({ message: 'No se puede eliminar un pedido que no ha sido entregado' });
+    const id = parsePositiveIntId(req.params.idPedido);
+    if (!id) {
+        return res.status(400).send({ message: "ID de pedido inválido" });
     }
 
     try {
-        await repository_4.delete({ id });
-        return res.status(200).send({ message: 'Pedido marcado como eliminado correctamente' });
-    } catch (error: any) {
-        return res.status(400).send({ message: `Error al eliminar el pedido: ${error.message}` });
+        const pedido = await repository.findOne({ id: String(id) });
+        if (!pedido) {
+            return res.status(404).send({ message: "Pedido no encontrado" });
+        }
+
+        if (pedido.estado !== ESTADOS_PEDIDO.ENTREGADO) {
+            return res.status(400).send({ message: "No se puede eliminar un pedido que no ha sido entregado" });
+        }
+
+        await repository.delete({ id: String(id) });
+        return res.status(200).send({ message: "Pedido marcado como eliminado correctamente" });
+    } catch (error) {
+        console.error("Error al eliminar pedido:", error);
+        return res.status(500).send({ message: "Error al eliminar el pedido" });
     }
 }
 
 async function updateEstado(req: Request, res: Response) {
-    const idPedido = req.params.idPedido;
-    const { estado } = req.body;
-
-    if (!estado) {
-        return res.status(400).send({ message: 'El estado es obligatorio' });
+    const id = parsePositiveIntId(req.params.idPedido);
+    if (!id) {
+        return res.status(400).send({ message: "ID de pedido inválido" });
     }
 
-    const pedido = await repository_4.findOne({ id: idPedido });
-    if (!pedido) {
-        return res.status(404).send({ message: 'Pedido no encontrado' });
+    const rawEstado = req.body?.estado;
+    if (!rawEstado || typeof rawEstado !== "string" || !rawEstado.trim()) {
+        return res.status(400).send({ message: "El estado es obligatorio" });
     }
 
-    pedido.estado = String(estado); 
+    const estado = rawEstado.trim().toUpperCase();
+    if (!ESTADOS_PEDIDO_VALIDOS.includes(estado)) {
+        return res.status(400).send({ message: "Estado de pedido inválido" });
+    }
 
     try {
-        const updatedPedido = await repository_4.updateEstado(idPedido, pedido.estado);
-        return res.status(200).send({ message: 'Estado del pedido actualizado correctamente', data: updatedPedido });
-    } catch (error: any) {
-        return res.status(400).send({ message: error.message });
+        const pedido = await repository.findOne({ id: String(id) });
+        if (!pedido) {
+            return res.status(404).send({ message: "Pedido no encontrado" });
+        }
+
+        if (pedido.estado === ESTADOS_PEDIDO.ENTREGADO && estado !== ESTADOS_PEDIDO.ENTREGADO) {
+            return res.status(400).send({ message: "No se puede cambiar el estado de un pedido entregado" });
+        }
+
+        const updatedPedido = await repository.updateEstado(String(id), estado);
+        return res.status(200).send({ message: "Estado del pedido actualizado correctamente", data: updatedPedido });
+    } catch (error) {
+        console.error("Error al actualizar estado:", error);
+        return res.status(500).send({ message: "Error al actualizar el estado del pedido" });
     }
 }
 
 async function sendConfirmationEmail(pedido: Pedido) {
     try {
-        const cliente = await repository_4.getClienteById(pedido.idCliente);
-        
+        const cliente = await repository.getClienteById(pedido.idCliente);
         if (!cliente || !cliente.email) {
-            console.log('No se encontró el correo del cliente');
             return;
         }
 
-        const hamburguesaRepository = new HamburguesaRepository();  
+        const items = (pedido.hamburguesas || []) as { nombre: string; cantidad: number; precioUnitario?: number }[];
+        const subtotal = items.reduce((acc, h) => acc + Number(h.precioUnitario ?? 0) * h.cantidad, 0);
+        const total = Number(pedido.montoTotal ?? subtotal);
+        const precioDelivery = Math.max(0, Number((total - subtotal).toFixed(2)));
 
-        const hamburguesasConPrecio = await Promise.all(pedido.hamburguesas!.map(async (h) => {
-            const precioHamburguesa = await hamburguesaRepository.getPrecioById(h.idHamburguesa);  
-            return { ...h, precio: precioHamburguesa };
-        }));
-
-        const subtotal = hamburguesasConPrecio.reduce((acc, h) => acc + (h.precio || 0) * h.cantidad, 0);
-        
-        let precioDelivery = 0;
-        if (pedido.modalidad.toLowerCase() === 'delivery') {
-            const [rows] = await pool.query<RowDataPacket[]>(
-                "SELECT precio FROM delivery ORDER BY fechaActualizacion DESC LIMIT 1"
-            );
-            if (rows.length > 0) {
-                precioDelivery = Number(rows[0].precio);
-            }
-        }
-        
-        const total = subtotal + precioDelivery;
+        const itemsHtml = items
+            .map((h) => `<li>${escapeHtml(h.nombre)} x ${h.cantidad} - $${(Number(h.precioUnitario ?? 0) * h.cantidad).toFixed(2)}</li>`)
+            .join("");
 
         const mailOptions = {
-            from: 'hamburgueseriautn@gmail.com', 
+            from: process.env.EMAIL_USER || "hamburgueseriautn@gmail.com",
             to: cliente.email,
-            subject: `Confirmación de Pedido - ${pedido.idPedido}`,
+            subject: `Confirmación de Pedido - #${pedido.idPedido}`,
             html: `
                 <h1 style="color: #333; font-family: Arial, sans-serif;">Confirmación de Pedido</h1>
-                <p>Hola <strong>${cliente.nombre}</strong>,</p>
+                <p>Hola <strong>${escapeHtml(cliente.nombre)}</strong>,</p>
                 <p>Tu pedido ha sido confirmado. Aquí están los detalles:</p>
                 <table style="width: 100%; border-collapse: collapse; font-family: Arial, sans-serif;">
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Modalidad</th>
-                        <td style="border: 1px solid #ddd; padding: 8px;">${pedido.modalidad}</td>
+                        <td style="border: 1px solid #ddd; padding: 8px;">${escapeHtml(pedido.modalidad)}</td>
                     </tr>
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Estado</th>
-                        <td style="border: 1px solid #ddd; padding: 8px;">${pedido.estado}</td>
+                        <td style="border: 1px solid #ddd; padding: 8px;">${escapeHtml(pedido.estado)}</td>
                     </tr>
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Hamburguesas</th>
-                        <td style="border: 1px solid #ddd; padding: 8px;">
-                            <ul>
-                                ${hamburguesasConPrecio.map(h => `<li>${h.nombre} x ${h.cantidad} - $${h.precio! * h.cantidad}</li>`).join('')}
-                            </ul>
-                        </td>
+                        <td style="border: 1px solid #ddd; padding: 8px;"><ul>${itemsHtml}</ul></td>
                     </tr>
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Subtotal</th>
@@ -201,21 +310,19 @@ async function sendConfirmationEmail(pedido: Pedido) {
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Delivery</th>
                         <td style="border: 1px solid #ddd; padding: 8px;">$${precioDelivery.toFixed(2)}</td>
-                    </tr>` : ''}
+                    </tr>` : ""}
                     <tr>
                         <th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Total</th>
                         <td style="border: 1px solid #ddd; padding: 8px; font-weight: bold;">$${total.toFixed(2)}</td>
                     </tr>
                 </table>
-                <p style="margin-top: 20px; font-size: 16px;">Gracias por tu compra. Te esperamos pronto en nuestra hamburguesería :).</p> 
-                <p style="margin-top: 20px; font-size: 16px;">Dirección: Zeballos 1341 </p>  
-                <p style="margin-top: 20px; font-size: 16px;">Mail de contacto: <strong>hamburgueseriautn@gmail.com</strong> </p>            `
+                <p style="margin-top: 20px; font-size: 16px;">Gracias por tu compra. Dirección: Zeballos 1341.</p>
+            `
         };
 
         await transporter.sendMail(mailOptions);
-        console.log('Correo enviado exitosamente');
     } catch (error) {
-        console.error('Error al enviar el correo:', error);
+        console.error("Error al enviar correo de confirmación:", error);
     }
 }
 

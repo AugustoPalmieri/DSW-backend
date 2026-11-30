@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import path from 'path';
 import { clienteRouter } from './cliente/cliente.routes.js';
 import { hamburguesaRouter } from './hamburguesa/hamburguesa.routes.js';
 import { ingredienteRouter } from './ingrediente/ingrediente.routes.js';
@@ -11,6 +10,7 @@ import contactoRoutes from './contacto/contacto.routes.js';
 import adminRoutes from './adminstrador/admin.routes.js';
 import { deliveryRouter } from './delivery/delivery.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { uploadsDir } from './shared/uploadsPath.js';
 
 export const app = express();
 
@@ -25,7 +25,7 @@ app.use(cors({
   origin: allowedOrigins
 }));
 
-app.use('/uploads', express.static(path.resolve('./uploads')));
+app.use('/uploads', express.static(uploadsDir));
 app.use('/api/clientes', clienteRouter);
 app.use('/api/hamburguesas', hamburguesaRouter);
 app.use('/api/ingredientes', ingredienteRouter);
