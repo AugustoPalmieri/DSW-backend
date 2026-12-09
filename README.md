@@ -1,75 +1,90 @@
 # 🍔 Sistema de Gestión Integral de Hamburguesería
-## **Universidad Tecnologica Nacional**
-## **Desarrollo de Software**
+
+## **Universidad Tecnológica Nacional - FRRo**
+### **Desarrollo de Software**
 
 ## Participantes
- Nombre | Legajo |
+
+| Nombre | Legajo |
 |--------|--------|
 | Diaz, Iñaki Enrique | 48944 |
 | Palmieri, Augusto | 51705 |
 
-## <img src="\uploads\u14.png" alt= "imagen presentacion" width="600"/>
+<img src="./uploads/u14.png" alt="Imagen presentación" width="600"/>
+
+---
 
 # DSW-backend - API Hamburguesería
 
-API REST para sistema de gestión integral de hamburguesería desarrollada con Node.js, Express y TypeScript.
+API REST para el sistema de gestión integral de hamburguesería desarrollada con Node.js, Express y TypeScript (ESM).
 
 ## Tecnologías
 
-- Node.js + Express
-- TypeScript
-- MySQL
-- JWT para autenticación
-- Multer para subida de archivos
-- Nodemailer para emails
+- Node.js + Express 4
+- TypeScript (ESM)
+- MySQL 8 (`mysql2`)
+- Autenticación JWT (`jsonwebtoken`) + hash con `bcryptjs`
+- Subida de imágenes con `multer`
+- Envío de correos con `nodemailer`
+- Tests de integración con `jest` y `supertest`
 
 ## Requisitos previos
 
 - Node.js 18+
 - MySQL 8.0+
-- npm o pnpm
+- npm
 
-## Instalación
+## Instalación y puesta en marcha
+
+1. Instalar dependencias:
+
+```bash
 npm install
+```
 
-# Desarrollo
+2. Crear bases de datos y usuario local en MySQL ejecutando `db/bootstrap.sql` (con usuario `root` o con privilegios administrativos):
+
+```bash
+mysql -u root -p < db/bootstrap.sql
+```
+
+3. Crear el archivo `.env` a partir de `.env.example` y completar las variables necesarias (`JWT_SECRET`, `EMAIL_USER`, `EMAIL_PASSWORD`, `ADMIN_EMAIL`, etc.):
+
+```bash
+cp .env.example .env
+```
+
+4. Ejecutar migraciones (desarrollo y testing) y datos iniciales de desarrollo:
+
+```bash
+npm run db:migrate
+npm run db:migrate:test
+npm run db:seed
+```
+
+5. Levantar el servidor en desarrollo (`http://localhost:3000`):
+
+```bash
 npm run start:dev
+```
 
-# El servidor corre en http://localhost:3000
+## Scripts disponibles
 
-## Endpoints princpales
-# Clientes
-POST /api/clientes - Registrar cliente
+- `npm run start:dev`: compila en modo watch y reinicia el servidor.
+- `npm run build`: compila TypeScript en `dist/`.
+- `npm start`: ejecuta el servidor compilado (`dist/server.js`).
+- `npm run db:migrate`: aplica migraciones pendientes en `DB_NAME`.
+- `npm run db:migrate:test`: aplica migraciones pendientes en `DB_NAME_TEST`.
+- `npm run db:seed`: inserta datos iniciales de desarrollo.
+- `npm test`: ejecuta la suite de tests contra `DB_NAME_TEST`.
 
-GET /api/clientes - Listar clientes
+## Endpoints principales
 
-PUT /api/clientes/:id - Actualizar cliente
-
-# Hamburguesas
-GET /api/hamburguesas - Listar hamburguesas
-
-POST /api/hamburguesas - Crear hamburguesa
-
-PUT /api/hamburguesas/:id - Actualizar hamburguesa
-
-# Pedidos
-POST /api/pedidos - Crear pedido
-
-GET /api/pedidos - Listar pedidos
-
-PUT /api/pedidos/:id - Actualizar estado
-
-# Ingredientes
-GET /api/ingredientes - Listar ingredientes
-
-POST /api/ingredientes - Crear ingrediente
-
-## testing
-- npm test
-
-## Archivo .env
-JWT_SECRET=tu_clave_secreta
-
-EMAIL_USER=tu_email@gmail.com
-
-EMAIL_PASSWORD=tu_password_app
+- **Clientes y autenticación:** `/api/clientes` (`POST /`, `POST /login`, `GET /`, `GET /:id`, `PUT /:id`, `DELETE /:id`, `/request-password-reset`, `/verify-reset-code`, `/reset-password`)
+- **Administrador (OTP):** `/api/admin` (`POST /enviar-codigo`, `POST /verificar-codigo`)
+- **Hamburguesas:** `/api/hamburguesas` (`GET /`, `GET /:id`, `POST /`, `PUT /:id`, `DELETE /:id`)
+- **Precios:** `/api/precios` (`GET /`, `GET /:idHamburguesa`, `POST /`, `PUT /:idHamburguesa/:fechaDesde`)
+- **Ingredientes:** `/api/ingredientes` (`GET /`, `GET /:id`, `POST /`, `PUT /:id`, `DELETE /:id`)
+- **Pedidos:** `/api/pedidos` (`GET /`, `GET /:id`, `POST /`, `PUT /:id`, `PUT /:id/estado`, `DELETE /:id`)
+- **Delivery:** `/api/delivery` (`GET /`, `PUT /`)
+- **Contacto:** `/api/contacto` (`POST /`)
