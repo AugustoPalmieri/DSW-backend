@@ -7,7 +7,7 @@ import { ingredienteRouter } from './ingrediente/ingrediente.routes.js';
 import { pedidoRouter } from './pedido/pedido.routes.js';
 import precioRouter from './precio/precio.routes.js';
 import contactoRoutes from './contacto/contacto.routes.js';
-import adminRoutes from './adminstrador/admin.routes.js';
+import adminRoutes from './administrador/admin.routes.js';
 import { deliveryRouter } from './delivery/delivery.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { uploadsDir } from './shared/uploadsPath.js';
@@ -31,7 +31,7 @@ app.use('/api/hamburguesas', hamburguesaRouter);
 app.use('/api/ingredientes', ingredienteRouter);
 app.use('/api/pedidos', pedidoRouter);
 app.use('/api/precios', precioRouter);
-app.use('/contacto', contactoRoutes);
+app.use('/api/contacto', contactoRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/delivery', deliveryRouter);
 
